@@ -25,6 +25,7 @@ export class InsertJobError extends Error {
         this.stored = [...job.stored];
         this.failedHash = job.failedHash;
         this.result = job.result;
+        this.saves = [...job.saves];
     }
 }
 
@@ -65,6 +66,7 @@ export class InsertJobs {
         const job = {
             id: o.id || null, user: o.user, collectionKey: o.collectionKey,
             state: 'waiting', total: o.items.length, embedded: 0, stored: [],
+            saves: [], // how many chunks each save wrote, in order
             cancelRequested: null, failedHash: null, error: null, result: null,
             startedAt: Date.now(), lastProgressAt: Date.now(), finishedAt: null,
         };
@@ -132,14 +134,16 @@ export class InsertJobs {
             job.result = await o.save(batch) ?? job.result;
             lastSaveAt = Date.now();
             lastSaveMs = lastSaveAt - from;
+            // Counted first: they are stored even if what follows fails.
+            for (const item of batch) job.stored.push(item.hash);
+            job.saves.push(batch.length);
+            beat();
             // The collection's settings are recorded right after its first chunks
             // exist, here on the server, so no closed page can come between them.
             if (!saved) {
                 saved = true;
                 if (o.afterFirstSave) await o.afterFirstSave(job.result);
             }
-            for (const item of batch) job.stored.push(item.hash);
-            beat();
         };
         const step = Math.max(1, o.embedStep || 1);
         let failure = null;
@@ -184,10 +188,11 @@ export class InsertJobs {
         if (!job) return null;
         return {
             state: job.state, total: job.total, embedded: job.embedded, stored: job.stored.length,
+            saves: [...job.saves], storage: job.result ?? null,
             idleMs: job.finishedAt ? 0 : Date.now() - job.lastProgressAt,
             ...(withHashes ? { storedHashes: [...job.stored] } : {}),
             ...(job.finishedAt ? { finished: true, storedHashes: [...job.stored], failedHash: job.failedHash,
-                error: job.error, storage: job.result ?? null } : {}),
+                error: job.error } : {}),
         };
     }
 

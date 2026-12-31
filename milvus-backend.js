@@ -128,13 +128,18 @@ class MilvusBackend {
 
         console.log(`[Milvus] Initializing connection to ${next.address}...`);
 
+        let candidate = null;
         try {
             ({ MilvusClient, DataType } = await import('@zilliz/milvus2-sdk-node'));
-            const candidate = new MilvusClient({
+            candidate = new MilvusClient({
                 address: next.address,
                 token: next.token,
                 ssl: next.ssl
             });
+            // VH-163: the client starts connecting by itself. Nobody waited for that
+            // promise, so with the server unreachable its error was unhandled - which
+            // makes SillyTavern shut down. (The call below reports the problem.)
+            candidate.connectPromise?.catch?.(() => {});
 
             // Test connection by listing collections
             await candidate.listCollections();
@@ -167,6 +172,7 @@ class MilvusBackend {
             
         } catch (error) {
             // The previous client (if any) is still in place and still connected.
+            if (candidate && candidate !== this.client) Promise.resolve().then(() => candidate.closeConnection?.()).catch(() => {});
             console.error('[Milvus] Connection failed:', error.message);
             throw error;
         }

@@ -3556,7 +3556,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req, 
      *   logicalCollectionId? the collection inside a shared store
      *   initialConfig?     first-vectorization settings, saved right after the first chunks
      *   skipStored?        do not embed hashes that are already stored (a retry) }
-     * Reply: { inserted, stored: hash[], total, cancelled } - also with an error, for what was saved before it.
+     * Reply: { inserted, stored: hash[], saves: number[], total, cancelled } - also with an error, for what was saved before it.
      */
     router.post('/chunks/insert', requireVectHareCollection, async (req, res) => {
         try {
@@ -3664,6 +3664,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req, 
                 inserted: job.stored.length,
                 total: job.total,
                 stored: job.stored,
+                saves: job.saves,
                 cancelled: job.state === 'cancelled',
                 // 9c: where a v2 collection's vectors went (the extension records it).
                 ...(handler.v2 && job.result ? { storage: job.result } : {}),
@@ -3678,7 +3679,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req, 
                 console.error(`[${pluginName}] chunks/insert error:`, error);
             }
             res.status([400, 409].includes(error.status) ? error.status : 500).json({ error: error.message,
-                ...(error instanceof InsertJobError ? { stored: error.stored, failedHash: error.failedHash,
+                ...(error instanceof InsertJobError ? { stored: error.stored, saves: error.saves, failedHash: error.failedHash,
                     ...(req.vh2 && error.result ? { storage: error.result } : {}) } : {}) });
         }
     });
@@ -4512,6 +4513,22 @@ function getStringHash(str, seed = 0) {
 }
 
 /**
+ * Runs fn for every item, six at a time, so that listing many collections does
+ * not wait for one after another. Returns what they gave, in order, without nulls.
+ */
+async function aFewAtATime(items, fn) {
+    const results = new Array(items.length);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(6, items.length) }, async () => {
+        while (next < items.length) {
+            const i = next++;
+            results[i] = await fn(items[i], i);
+        }
+    }));
+    return results.filter(r => r != null);
+}
+
+/**
  * Scan all sources for collections
  */
 async function scanAllSourcesForCollections(vectorsPath, ownerFilter = null) {
@@ -4626,13 +4643,13 @@ async function scanAllSourcesForCollections(vectorsPath, ownerFilter = null) {
                 const listing = await qdrantBackend._request('GET', '/collections');
                 const collections = listing.result?.collections?.map(c => c.name);
                 if (!Array.isArray(collections)) throw new Error('Qdrant did not list its collections');
-                for (const collectionName of collections) {
+                allCollections.push(...await aFewAtATime(collections, async collectionName => {
                     // 9c: a v2 shared store is not a collection of its own
                     // (its collections are tenants inside it).
-                    if (MT_V2_NAME.test(collectionName)) continue;
+                    if (MT_V2_NAME.test(collectionName)) return null;
                     try {
                         if (ownerFilter && (isReservedSharedCollection(collectionName) ||
-                            !await ownerFilter.allowed(collectionName))) continue;
+                            !await ownerFilter.allowed(collectionName))) return null;
                         const name = qdrantBackend._parseCollectionName(collectionName);
                         const route = `/collections/${name}`;
                         const countResponse = await qdrantBackend._request(
@@ -4650,17 +4667,26 @@ async function scanAllSourcesForCollections(vectorsPath, ownerFilter = null) {
                         const parts = collectionName.split(':');
                         const legacySource = parts.length === 2 ? parts[0]
                             : parts.length === 3 ? parts[1] : 'unknown';
-                        const source = sampleResponse.result?.points?.[0]
+                        let source = sampleResponse.result?.points?.[0]
                             ?.payload?.embeddingSource || legacySource;
-                        allCollections.push({
+                        // VH-152: a store that has no chunks yet (or none left) still
+                        // says in its saved settings which provider it is for.
+                        if (source === 'unknown') {
+                            const info = await qdrantBackend._request('GET', route);
+                            const saved = Object.entries(info?.result?.config?.metadata || {})
+                                .find(([key]) => key.startsWith('vecthare_initial_'))?.[1];
+                            source = saved?.snapshot?.embedding?.provider || 'unknown';
+                        }
+                        return {
                             id: collectionName, source, backend: 'qdrant',
                             chunkCount, modelCount: 1,
-                        });
+                        };
                     } catch (e) {
                         incomplete.add('qdrant');
                         console.warn(`[${pluginName}] Qdrant: Failed to read ${collectionName}:`, e.message);
+                        return null;
                     }
-                }
+                }));
             }
         } catch (e) {
             incomplete.add('qdrant');
@@ -4728,15 +4754,15 @@ async function listV2TenantCollections(req) {
                     const info = await qdrantBackend._request('GET', `/collections/${name}`);
                     const metadata = info?.result?.config?.metadata || {};
                     const dim = Number(MT_V2_NAME.exec(name)[1]);
-                    for (const [key, value] of Object.entries(metadata)) {
-                        if (!key.startsWith('vecthare_initial_')) continue;
+                    collections.push(...await aFewAtATime(Object.entries(metadata), async ([key, value]) => {
+                        if (!key.startsWith('vecthare_initial_')) return null;
                         const record = decode(value);
                         const tenant = record && mine(key, record);
-                        if (!tenant) continue;
+                        if (!tenant) return null;
                         const chunkCount = await qdrantBackend.countTenant(name, tenant.tenantKey);
-                        collections.push({ id: record.collectionId, source: record.snapshot.embedding?.provider || 'transformers',
-                            backend: 'qdrant', chunkCount, modelCount: 1, storage: { layout: 'mt-v2', physical: name, dim } });
-                    }
+                        return { id: record.collectionId, source: record.snapshot.embedding?.provider || 'transformers',
+                            backend: 'qdrant', chunkCount, modelCount: 1, storage: { layout: 'mt-v2', physical: name, dim } };
+                    }));
                 } catch (error) {
                     if (!incomplete.includes('qdrant')) incomplete.push('qdrant');
                     console.warn(`[${pluginName}] Qdrant: could not list the collections in ${name}:`, error.message);
@@ -4750,7 +4776,7 @@ async function listV2TenantCollections(req) {
     try {
         if (milvusBackend.isConnected) {
             const names = await milvusBackend.listCollectionNames();
-            for (const name of names.filter(n => MT_V2_NAME.test(n) || /^vh_[0-9a-f]{24}$/.test(n))) {
+            await aFewAtATime(names.filter(n => MT_V2_NAME.test(n) || /^vh_[0-9a-f]{24}$/.test(n)), async name => {
                 try {
                     const described = await milvusBackend.describeProperties(name);
                     const layout = MT_V2_NAME.test(name) ? 'mt-v2' : 'per-collection';
@@ -4768,7 +4794,7 @@ async function listV2TenantCollections(req) {
                     if (!incomplete.includes('milvus')) incomplete.push('milvus');
                     console.warn(`[${pluginName}] Milvus: could not list the collections in ${name}:`, error.message);
                 }
-            }
+            });
         }
     } catch (error) {
         if (!incomplete.includes('milvus')) incomplete.push('milvus');
