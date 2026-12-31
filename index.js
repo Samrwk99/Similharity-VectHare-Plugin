@@ -30,6 +30,7 @@ import { copyCollection, deleteCopy, parseLocation } from './storage-move.js';
 import { isReservedSharedCollection } from './qdrant-backend.js';
 import milvusBackend, { ALL_TENANTS, parseMilvusTenant, normalizeMilvusTenant } from './milvus-backend.js';
 import { toSafeHashList, requireSafeHash, isSafeFilterString } from './safe-values.js';
+import { InsertJobs, InsertJobError } from './insert-jobs.js';
 
 const pluginName = 'similharity';
 // One source for the version: package.json. VectHare shows it beside its own
@@ -49,7 +50,8 @@ const PLUGIN_PROTOCOL = 1;
 async function countPlainVectraIndexItems(dir) {
     const entries = await fs.readdir(dir, { withFileTypes: true });
     const allowed = new Set(['index.json', 'vecthare-initial-config.json']);
-    if (entries.some(entry => !entry.isFile() || entry.isSymbolicLink() || !allowed.has(entry.name)) ||
+    if (entries.some(entry => !entry.isFile() || entry.isSymbolicLink() ||
+            !(allowed.has(entry.name) || isVectraLeftover(entry.name))) ||
         !entries.some(entry => entry.name === 'index.json')) return null;
     try {
         const index = JSON.parse(await fs.readFile(path.join(dir, 'index.json'), 'utf8'));
@@ -672,8 +674,7 @@ export async function init(router) {
                     type: 'vectra',
 
                     list: async (collectionId, source, model, directories, options = {}) => {
-                        const store = await getIndex(directories, collectionId, source, model);
-                        const items = await store.listItems();
+                        const items = await readVectraItems(directories, collectionId, source, model);
 
                         // Apply pagination
                         const offset = options.offset || 0;
@@ -696,8 +697,7 @@ export async function init(router) {
                     },
 
                     get: async (collectionId, hash, source, model, directories) => {
-                        const store = await getIndex(directories, collectionId, source, model);
-                        const items = await store.listItems();
+                        const items = await readVectraItems(directories, collectionId, source, model);
                         const item = items.find(i => i.metadata.hash == hash);
                         if (!item) return null;
                         return {
@@ -752,7 +752,7 @@ export async function init(router) {
                                     }
                                 });
                             }
-                            await store.endUpdate();
+                            await commitVectraUpdate(store);
                             rememberVectraIndex(folder, store, await vectraIndexStat(folder));
                         });
                     },
@@ -779,8 +779,8 @@ export async function init(router) {
                                 text: newText
                             }
                         });
-                        await store.endUpdate();
-                        await store.deleteItem(item.id);
+                        await store.deleteItem(item.id); // the old record, in the same save
+                        await commitVectraUpdate(store);
 
                         return { oldHash: hash, newHash, text: newText };
                     }),
@@ -804,8 +804,8 @@ export async function init(router) {
                                 text: item.metadata.text   // Preserve text
                             }
                         });
-                        await store.endUpdate();
-                        await store.deleteItem(item.id);
+                        await store.deleteItem(item.id); // the old record, in the same save
+                        await commitVectraUpdate(store);
 
                         return { hash, metadata };
                     }),
@@ -813,17 +813,14 @@ export async function init(router) {
                     delete: async (collectionId, hashes, source, model, directories) => withVectraFolderLock(
                         await vectraFolder(directories, collectionId, source, model), async () => {
                         const store = await getIndex(directories, collectionId, source, model);
-                        const items = await store.listItems();
-
-                        let deleted = 0;
-                        for (const hash of hashes) {
-                            const item = items.find(i => i.metadata.hash == hash);
-                            if (item) {
-                                await store.deleteItem(item.id);
-                                deleted++;
-                            }
-                        }
-                        return deleted;
+                        const wanted = new Set(hashes.map(String));
+                        const doomed = (await store.listItems()).filter(item => wanted.has(String(item.metadata?.hash)));
+                        if (!doomed.length) return 0;
+                        // Every copy of a hash, in one save.
+                        await store.beginUpdate();
+                        for (const item of doomed) await store.deleteItem(item.id);
+                        await commitVectraUpdate(store);
+                        return doomed.length;
                     }),
 
                     query: async (collectionId, queryVector, topK, threshold, source, model, directories, options = {}) => {
@@ -950,8 +947,7 @@ export async function init(router) {
                     },
 
                     stats: async (collectionId, source, model, directories) => {
-                        const store = await getIndex(directories, collectionId, source, model);
-                        const items = await store.listItems();
+                        const items = await readVectraItems(directories, collectionId, source, model);
 
                         let totalCharacters = 0;
                         let totalTokens = 0;
@@ -1037,7 +1033,6 @@ export async function init(router) {
                         const itemsNeedingVectors = itemsWithVectors.filter(i => !i.vector);
 
                         if (itemsNeedingVectors.length > 0) {
-                            console.log(`[LanceDB] Generating embeddings for ${itemsNeedingVectors.length} items`);
                             const texts = itemsNeedingVectors.map(i => i.text);
                             const vectors = await getVectorsForSource(source, texts, model, directories, req);
 
@@ -1121,7 +1116,6 @@ export async function init(router) {
                         const itemsNeedingVectors = itemsWithVectors.filter(i => !i.vector);
 
                         if (itemsNeedingVectors.length > 0) {
-                            console.log(`[Qdrant] Generating embeddings for ${itemsNeedingVectors.length} items`);
                             const texts = itemsNeedingVectors.map(i => i.text);
                             const vectors = await getVectorsForSource(source, texts, model, directories, req);
 
@@ -1215,7 +1209,6 @@ export async function init(router) {
                         const itemsNeedingVectors = itemsWithVectors.filter(i => !i.vector);
 
                         if (itemsNeedingVectors.length > 0) {
-                            console.log(`[Milvus] Generating embeddings for ${itemsNeedingVectors.length} items`);
                             const texts = itemsNeedingVectors.map(i => i.text);
                             const vectors = await getVectorsForSource(source, texts, model, directories, req);
 
@@ -1287,7 +1280,7 @@ export async function init(router) {
             version: pluginVersion,
             protocol: PLUGIN_PROTOCOL,
             backends: ['vectra', 'lancedb', 'qdrant', 'milvus'],
-            capabilities: { ownedStateTokens: 1, ledgerTokens: 1, leases: 1, storageReport: 1, scopedTenancy: V2_CAPABILITY },
+            capabilities: { ownedStateTokens: 1, ledgerTokens: 1, leases: 1, storageReport: 1, scopedTenancy: V2_CAPABILITY, insertJobs: 1 },
         });
     });
 
@@ -1976,118 +1969,124 @@ export async function init(router) {
         }
     });
 
-    /** Store initial vectorization provenance alongside the backend collection.
-     * This endpoint never changes vectors and never replaces a saved record.
+    /** Stores the first-vectorization settings alongside the backend collection.
+     * Never changes vectors and never replaces a saved record.
+     * @returns {Promise<[number, object]>} HTTP status and answer
      */
+    async function storeInitialConfig(req, input) {
+        const { backend = 'standard', collectionId, physicalCollectionId,
+            source = 'transformers', model = '', snapshot, storage } = input || {};
+        if (typeof collectionId !== 'string' || !collectionId ||
+            !snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot) ||
+            snapshot.schemaVersion !== 1 || snapshot.storage?.backend !== backend ||
+            snapshot.embedding?.provider !== source) {
+            return [400, { error: 'Invalid initial collection configuration' }];
+        }
+        // 9d (P8): remote saved settings carry the SillyTavern user who wrote
+        // them (set here, never by the client), so a per-collection store on a
+        // server shared by several users has a known owner.
+        const owner = (backend === 'qdrant' || backend === 'milvus') ? userHandle(req) : null;
+        const record = { collectionId, snapshot, ...(owner ? { owner } : {}) };
+        const json = JSON.stringify(record, null, 2);
+        if (Buffer.byteLength(json, 'utf8') > 65536) return [413, { error: 'Configuration too large' }];
+
+        let saved = false;
+        // 9c: a v2 collection keeps its saved settings in its physical store,
+        // keyed by its tenant (so two users' collections never share a slot).
+        if (storage !== undefined && storage !== null) {
+            const v = await resolveV2Request(req, backend, collectionId, storage);
+            if (v.error) return [v.status || 400, { error: v.error }];
+            if (!v.physical || (physicalCollectionId && physicalCollectionId !== v.physical)) {
+                return [409, { error: 'The collection has no vectors in this storage yet' }];
+            }
+            if (snapshot.storage?.layout !== v.layout) {
+                return [400, { error: 'Snapshot storage layout does not match the request' }];
+            }
+            const v2Record = { ...record, location: { layout: v.layout, physical: v.physical, dim: v.dim } };
+            saved = backend === 'qdrant'
+                ? await qdrantBackend.saveInitialCollectionConfig(v.physical, v.configKey, v2Record)
+                : await milvusBackend.saveConfigV2(v.physical, v.configKey, v2Record);
+            return [200, { success: true, saved, location: v2Record.location }];
+        }
+        if (backend === 'qdrant' || backend === 'milvus') {
+            // Different logical collections can share one physical vector store.
+            const key = `vecthare_initial_${createHash('sha256').update(collectionId).digest('hex')}`;
+            if (backend === 'qdrant') {
+                if (physicalCollectionId !== collectionId &&
+                    physicalCollectionId !== 'vecthare_multitenancy') {
+                    return [400, { error: 'Invalid physical Qdrant collection name' }];
+                }
+                // VH-004/VH-033: nobody stamps a store that is not theirs.
+                const denied = physicalCollectionId === 'vecthare_multitenancy'
+                    ? await legacyOwnerDenied(req, collectionId)
+                    : await qdrantOwnerDenied(req, physicalCollectionId);
+                if (denied) return [403, { error: denied }];
+                saved = await qdrantBackend.saveInitialCollectionConfig(physicalCollectionId, key, record);
+                ownerCache.delete(ownerCacheKey(physicalCollectionId)); // its stamp is known now
+            } else {
+                const denied = await legacyOwnerDenied(req, collectionId, `milvus:${collectionId}`);
+                if (denied) return [403, { error: denied }];
+                saved = await milvusBackend.saveInitialCollectionConfig(key, record);
+            }
+        } else if (['standard', 'vectra', 'lancedb'].includes(backend)) {
+            const segment = (value) => {
+                if (typeof value !== 'string' || !value || value === '.' || value === '..' ||
+                    !/^[a-zA-Z0-9_.-]+$/.test(value)) {
+                    throw new Error('Unsafe collection storage path component');
+                }
+                return value;
+            };
+            let folder;
+            if (backend === 'lancedb') {
+                await ensureLanceDBInitialized(req.user.directories);
+                // Use the same table-name conversion as lancedb-backend.js.
+                const table = collectionId.replace(/[^a-zA-Z0-9_.-]/g, '_');
+                const safeSource = segment(source);
+                if (!await (await lanceFor(req.user.directories)).getCollection(collectionId, source)) {
+                    return [409, { error: 'LanceDB table does not exist' }];
+                }
+                folder = path.join(req.user.directories.vectors, 'lancedb', safeSource, `${segment(table)}.lance`);
+            } else {
+                const parts = [req.user.directories.vectors, sanitize(source), sanitize(collectionId)];
+                // VH-094: next to the chunks, in SillyTavern's folder.
+                const scoped = await vectraScopedModel(req.user.directories, collectionId, source, model);
+                if (scoped) parts.push(sanitize(scoped));
+                folder = path.join(...parts);
+                // Do not call getIndex here: it creates missing indexes.
+                // Provenance must attach only to a real, written collection.
+                try {
+                    if (!(await fs.stat(path.join(folder, 'index.json'))).isFile()) {
+                        throw new Error('Vectra index missing');
+                    }
+                } catch {
+                    return [409, { error: 'Vectra collection does not exist' }];
+                }
+            }
+            if (!(await fs.stat(folder)).isDirectory()) {
+                return [409, { error: 'Collection storage directory missing' }];
+            }
+            const filename = path.join(folder, 'vecthare-initial-config.json');
+            try {
+                // Exclusive creation prevents accidental overwrites.
+                await fs.writeFile(filename, json, { encoding: 'utf8', flag: 'wx' });
+                saved = true;
+            } catch (error) {
+                if (error.code !== 'EEXIST') throw error;
+                const original = JSON.parse(await fs.readFile(filename, 'utf8'));
+                if (original.collectionId !== collectionId || original.snapshot?.schemaVersion !== 1) {
+                    throw new Error('Existing collection configuration is invalid or belongs to another collection');
+                }
+            }
+        } else {
+            return [400, { error: 'Unsupported vector backend' }];
+        }
+        return [200, { success: true, saved }];
+    }
+
     router.post('/collections/initial-config', requireVectHareCollection, async (req, res) => {
         try {
-            const { backend = 'standard', collectionId, physicalCollectionId,
-                source = 'transformers', model = '', snapshot } = req.body || {};
-            if (typeof collectionId !== 'string' || !collectionId ||
-                !snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot) ||
-                snapshot.schemaVersion !== 1 || snapshot.storage?.backend !== backend ||
-                snapshot.embedding?.provider !== source) {
-                return res.status(400).json({ error: 'Invalid initial collection configuration' });
-            }
-            // 9d (P8): remote saved settings carry the SillyTavern user who wrote
-            // them (set here, never by the client), so a per-collection store on a
-            // server shared by several users has a known owner.
-            const owner = (backend === 'qdrant' || backend === 'milvus') ? userHandle(req) : null;
-            const record = { collectionId, snapshot, ...(owner ? { owner } : {}) };
-            const json = JSON.stringify(record, null, 2);
-            if (Buffer.byteLength(json, 'utf8') > 65536) return res.status(413).json({ error: 'Configuration too large' });
-
-            let saved = false;
-            // 9c: a v2 collection keeps its saved settings in its physical store,
-            // keyed by its tenant (so two users' collections never share a slot).
-            if (req.body?.storage !== undefined && req.body?.storage !== null) {
-                const v = await resolveV2Request(req, backend, collectionId, req.body.storage);
-                if (v.error) return res.status(v.status || 400).json({ error: v.error });
-                if (!v.physical || (physicalCollectionId && physicalCollectionId !== v.physical)) {
-                    return res.status(409).json({ error: 'The collection has no vectors in this storage yet' });
-                }
-                if (snapshot.storage?.layout !== v.layout) {
-                    return res.status(400).json({ error: 'Snapshot storage layout does not match the request' });
-                }
-                const v2Record = { ...record, location: { layout: v.layout, physical: v.physical, dim: v.dim } };
-                saved = backend === 'qdrant'
-                    ? await qdrantBackend.saveInitialCollectionConfig(v.physical, v.configKey, v2Record)
-                    : await milvusBackend.saveConfigV2(v.physical, v.configKey, v2Record);
-                return res.json({ success: true, saved, location: v2Record.location });
-            }
-            if (backend === 'qdrant' || backend === 'milvus') {
-                // Different logical collections can share one physical vector store.
-                const key = `vecthare_initial_${createHash('sha256').update(collectionId).digest('hex')}`;
-                if (backend === 'qdrant') {
-                    if (physicalCollectionId !== collectionId &&
-                        physicalCollectionId !== 'vecthare_multitenancy') {
-                        return res.status(400).json({ error: 'Invalid physical Qdrant collection name' });
-                    }
-                    // VH-004/VH-033: nobody stamps a store that is not theirs.
-                    const denied = physicalCollectionId === 'vecthare_multitenancy'
-                        ? await legacyOwnerDenied(req, collectionId)
-                        : await qdrantOwnerDenied(req, physicalCollectionId);
-                    if (denied) return res.status(403).json({ error: denied });
-                    saved = await qdrantBackend.saveInitialCollectionConfig(physicalCollectionId, key, record);
-                    ownerCache.delete(ownerCacheKey(physicalCollectionId)); // its stamp is known now
-                } else {
-                    const denied = await legacyOwnerDenied(req, collectionId, `milvus:${collectionId}`);
-                    if (denied) return res.status(403).json({ error: denied });
-                    saved = await milvusBackend.saveInitialCollectionConfig(key, record);
-                }
-            } else if (['standard', 'vectra', 'lancedb'].includes(backend)) {
-                const segment = (value) => {
-                    if (typeof value !== 'string' || !value || value === '.' || value === '..' ||
-                        !/^[a-zA-Z0-9_.-]+$/.test(value)) {
-                        throw new Error('Unsafe collection storage path component');
-                    }
-                    return value;
-                };
-                let folder;
-                if (backend === 'lancedb') {
-                    await ensureLanceDBInitialized(req.user.directories);
-                    // Use the same table-name conversion as lancedb-backend.js.
-                    const table = collectionId.replace(/[^a-zA-Z0-9_.-]/g, '_');
-                    const safeSource = segment(source);
-                    if (!await (await lanceFor(req.user.directories)).getCollection(collectionId, source)) {
-                        return res.status(409).json({ error: 'LanceDB table does not exist' });
-                    }
-                    folder = path.join(req.user.directories.vectors, 'lancedb', safeSource, `${segment(table)}.lance`);
-                } else {
-                    const parts = [req.user.directories.vectors, sanitize(source), sanitize(collectionId)];
-                    // VH-094: next to the chunks, in SillyTavern's folder.
-                    const scoped = await vectraScopedModel(req.user.directories, collectionId, source, model);
-                    if (scoped) parts.push(sanitize(scoped));
-                    folder = path.join(...parts);
-                    // Do not call getIndex here: it creates missing indexes.
-                    // Provenance must attach only to a real, written collection.
-                    try {
-                        if (!(await fs.stat(path.join(folder, 'index.json'))).isFile()) {
-                            throw new Error('Vectra index missing');
-                        }
-                    } catch {
-                        return res.status(409).json({ error: 'Vectra collection does not exist' });
-                    }
-                }
-                if (!(await fs.stat(folder)).isDirectory()) {
-                    return res.status(409).json({ error: 'Collection storage directory missing' });
-                }
-                const filename = path.join(folder, 'vecthare-initial-config.json');
-                try {
-                    // Exclusive creation prevents accidental overwrites.
-                    await fs.writeFile(filename, json, { encoding: 'utf8', flag: 'wx' });
-                    saved = true;
-                } catch (error) {
-                    if (error.code !== 'EEXIST') throw error;
-                    const original = JSON.parse(await fs.readFile(filename, 'utf8'));
-                    if (original.collectionId !== collectionId || original.snapshot?.schemaVersion !== 1) {
-                        throw new Error('Existing collection configuration is invalid or belongs to another collection');
-                    }
-                }
-            } else {
-                return res.status(400).json({ error: 'Unsupported vector backend' });
-            }
-            res.json({ success: true, saved });
+            const [status, answer] = await storeInitialConfig(req, req.body);
+            res.status(status).json(answer);
         } catch (error) {
             console.error(`[${pluginName}] Could not store initial collection configuration:`, error);
             res.status(500).json({ error: error.message });
@@ -3319,7 +3318,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req, 
             // SillyTavern after 1.19.1 adds a model argument: (text, apiUrl, model,
             // directories); 1.19.1 and older take (text, apiUrl, directories).
             const takesModel = await llamaCppTakesModel();
-            const embed = part => takesModel
+            const embed = part => (req?.vhInsertBeat?.(), takesModel)
                 ? getLlamaCppVector(part, apiUrl, model ? String(model) : '', directories)
                 : getLlamaCppVector(part, apiUrl, directories);
             // VH-142: a text longer than the server's batch size is embedded in parts
@@ -3426,6 +3425,22 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req, 
         }
     });
 
+    /** Every stored record of one collection for the given hashes. */
+    async function recordsByHash(handler, wanted, { collectionId, source, model, filters }, req) {
+        if (handler.v2) return await handler.getByHashes(wanted);
+        if (handler.type === 'milvus') return await milvusBackend.getItemsByHashes(wanted, filters);
+        const listed = await handler.list(collectionId, source, model, req.user.directories, {
+            offset: 0, limit: Number.MAX_SAFE_INTEGER, includeVectors: false,
+            strictRead: true, filters,
+        });
+        if (!Array.isArray(listed?.items) || listed.hasMore === true) {
+            throw new Error('The collection could not be read completely');
+        }
+        const set = new Set(wanted.map(String));
+        return listed.items.filter(item => set.has(String(item?.hash)))
+            .map(item => ({ hash: item.hash, text: item.text, metadata: item.metadata }));
+    }
+
     /**
      * POST /api/plugins/similharity/chunks/get-by-hashes
      * P5: the stored records of one collection for the given hashes (every
@@ -3443,23 +3458,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req, 
             const wanted = toSafeHashList(req.body?.hashes);
             if (backend === 'lancedb') await ensureLanceDBInitialized(req.user.directories);
             const handler = req.vh2 ? getV2Handler(req) : getBackendHandler(backend);
-            let items;
-            if (handler.v2) {
-                items = await handler.getByHashes(wanted);
-            } else if (handler.type === 'milvus') {
-                items = await milvusBackend.getItemsByHashes(wanted, filters);
-            } else {
-                const listed = await handler.list(collectionId, source, model, req.user.directories, {
-                    offset: 0, limit: Number.MAX_SAFE_INTEGER, includeVectors: false,
-                    strictRead: true, filters,
-                });
-                if (!Array.isArray(listed?.items) || listed.hasMore === true) {
-                    throw new Error('The collection could not be read completely');
-                }
-                const set = new Set(wanted.map(String));
-                items = listed.items.filter(item => set.has(String(item?.hash)))
-                    .map(item => ({ hash: item.hash, text: item.text, metadata: item.metadata }));
-            }
+            const items = await recordsByHash(handler, wanted, { collectionId, source, model, filters }, req);
             res.json({ success: true, complete: true, backend: handler.type, collectionId, items });
         } catch (error) {
             console.error(`[${pluginName}] chunks/get-by-hashes error:`, error);
@@ -3511,10 +3510,53 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req, 
         }
     });
 
+    // VH-149: see insert-jobs.js. How often a running insert saves: each save
+    // has a cost of its own (Standard rewrites the collection's file, a Milvus
+    // server limits flushes to one per 10 s), so slow stores save less often.
+    const insertJobs = new InsertJobs();
+    const saveInterval = type => lastSaveMs => Math.max(
+        { milvus: 10000, lancedb: 5000 }[type] || insertJobs.saveEveryMs, type === 'vectra' ? lastSaveMs * 10 : 0);
+    const insertJobCollection = (backend, logicalId) =>
+        `${['standard', 'vectra'].includes(backend) ? 'vectra' : backend}\u0000${logicalId}`;
+    const insertJobKey = (req, backend, logicalId) =>
+        `${userHandle(req) || ''}\u0000${insertJobCollection(backend, logicalId)}`;
+
+    /**
+     * POST /insert-jobs/status   { operationId, hashes? } - how far the caller's own insert is
+     * POST /insert-jobs/cancel   { operationId } - finish the text in progress, save, end
+     * POST /insert-jobs/settle   { backend, collectionId, takeOver? } - wait for abandoned inserts to end
+     */
+    router.post('/insert-jobs/status', (req, res) => {
+        const status = insertJobs.status(userHandle(req) || '', String(req.body?.operationId || ''), req.body?.hashes === true);
+        res.json({ success: true, known: status !== null, ...(status || {}) });
+    });
+    router.post('/insert-jobs/cancel', (req, res) => {
+        const cancelled = insertJobs.cancelById(userHandle(req) || '', String(req.body?.operationId || ''), 'stopped');
+        res.json({ success: true, cancelled });
+    });
+    router.post('/insert-jobs/settle', async (req, res) => {
+        const { backend = 'vectra', collectionId } = req.body || {};
+        if (typeof collectionId !== 'string' || !collectionId) return res.status(400).json({ error: 'collectionId is required' });
+        res.json({ success: true, ...await insertJobs.settle(insertJobKey(req, backend, collectionId),
+            { takeOver: req.body?.takeOver === true }) });
+    });
+
+    /** One line per insert, whatever the number of saves it took. */
+    function logInsert(job, backend, collectionId) {
+        const seconds = ((Date.now() - job.startedAt) / 1000).toFixed(1);
+        console.log(`[${pluginName}] ${job.state === 'cancelled' ? `Insert ended early (${job.cancelRequested.reason}): saved` : 'Saved'} ` +
+            `${job.stored.length}/${job.total} chunk(s) to ${backend} ${collectionId} in ${seconds}s`);
+    }
+
     /**
      * POST /api/plugins/similharity/chunks/insert
      * Insert new chunks
-     * Body: { backend, collectionId, items: [{hash, text, index, metadata?, vector?}], source?, model? }
+     * Body: { backend, collectionId, items: [{hash, text, index, metadata?, vector?}], source?, model?,
+     *   operationId?       the caller can ask for progress and cancel; a closed connection cancels
+     *   logicalCollectionId? the collection inside a shared store
+     *   initialConfig?     first-vectorization settings, saved right after the first chunks
+     *   skipStored?        do not embed hashes that are already stored (a retry) }
+     * Reply: { inserted, stored: hash[], total, cancelled } - also with an error, for what was saved before it.
      */
     router.post('/chunks/insert', requireVectHareCollection, async (req, res) => {
         try {
@@ -3524,11 +3566,19 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req, 
                 items,
                 source = 'transformers',
                 model = '',
-                filters = {}
+                filters = {},
+                initialConfig = null,
             } = req.body;
+            const operationId = typeof req.body.operationId === 'string' && /^[\w-]{8,80}$/.test(req.body.operationId)
+                ? req.body.operationId : null;
+            const logicalId = [req.body.logicalCollectionId, req.body.tenantCollectionId, collectionId]
+                .find(id => typeof id === 'string' && id);
 
             if (!collectionId) {
                 return res.status(400).json({ error: 'collectionId is required' });
+            }
+            if (initialConfig && (!isVectHareCollection(initialConfig.collectionId) || initialConfig.collectionId !== logicalId)) {
+                return res.status(400).json({ error: 'initialConfig names another collection' });
             }
             if (!items || !Array.isArray(items)) {
                 return res.status(400).json({ error: 'items array is required' });
@@ -3569,20 +3619,67 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req, 
             });
 
             const handler = req.vh2 ? getV2Handler(req) : getBackendHandler(backend);
-            const location = await handler.insert(collectionId, submitted, source, model, req.user.directories, req, filters);
+            const directories = req.user.directories;
+            const job = await insertJobs.run({
+                id: operationId,
+                user: userHandle(req) || '',
+                collectionKey: insertJobKey(req, backend, logicalId),
+                items: submitted,
+                embedStep: source === 'bananabread' ? 20 : 1,
+                embed: (texts, beat) => {
+                    req.vhInsertBeat = beat;
+                    return getVectorsForSource(source, texts, model, directories, req);
+                },
+                save: async ready => {
+                    const location = await handler.insert(collectionId, ready, source, model, directories, req, filters);
+                    // 9c: later saves of this job go to the store the first one chose.
+                    if (handler.v2 && location) { req.vh2.physical = location.physical; req.vh2.dim = location.dim; }
+                    return location || null;
+                },
+                afterFirstSave: initialConfig ? async location => {
+                    const [status, answer] = await storeInitialConfig(req, { ...initialConfig,
+                        ...(handler.v2 && location ? { storage: location, physicalCollectionId: location.physical } : {}) });
+                    if (status !== 200) throw new Error(`The collection's settings could not be saved: ${answer.error}`);
+                } : null,
+                alreadyStored: req.body.skipStored === true
+                    ? async hashes => (await recordsByHash(handler, toSafeHashList(hashes),
+                        { collectionId, source, model, filters }, req)).map(item => item.hash)
+                    : null,
+                saveInterval: saveInterval(handler.type),
+                onStart: started => {
+                    // The page was closed or lost its connection: nobody waits for the rest.
+                    if (!operationId) return;
+                    const closed = () => { if (!res.writableEnded) insertJobs.cancel(started, 'connection closed'); };
+                    // It may already have closed while this request was being checked.
+                    if (res.destroyed || req.socket?.destroyed) closed();
+                    else res.on?.('close', closed);
+                },
+            });
+            logInsert(job, handler.type, logicalId);
 
             res.json({
                 success: true,
                 backend: handler.type,
                 collectionId,
-                inserted: items.length,
+                inserted: job.stored.length,
+                total: job.total,
+                stored: job.stored,
+                cancelled: job.state === 'cancelled',
                 // 9c: where a v2 collection's vectors went (the extension records it).
-                ...(handler.v2 && location ? { storage: location } : {}),
+                ...(handler.v2 && job.result ? { storage: job.result } : {}),
             });
 
         } catch (error) {
-            console.error(`[${pluginName}] chunks/insert error:`, error);
-            res.status([400, 409].includes(error.status) ? error.status : 500).json({ error: error.message });
+            // One line: which of the texts failed and why; a stack only for our own faults.
+            if (error instanceof InsertJobError) {
+                console.error(`[${pluginName}] Insert into ${req.body?.logicalCollectionId || req.body?.collectionId} failed after ` +
+                    `${error.stored.length} saved chunk(s): ${error.message}`);
+            } else {
+                console.error(`[${pluginName}] chunks/insert error:`, error);
+            }
+            res.status([400, 409].includes(error.status) ? error.status : 500).json({ error: error.message,
+                ...(error instanceof InsertJobError ? { stored: error.stored, failedHash: error.failedHash,
+                    ...(req.vh2 && error.result ? { storage: error.result } : {}) } : {}) });
         }
     });
 
@@ -4191,6 +4288,16 @@ async function getIndex(directories, collectionId, source, model) {
     return store;
 }
 
+/**
+ * The stored items; none when the collection does not exist. Looking must not
+ * create it: an empty folder without saved settings reads as a collection of
+ * unknown origin, and the chat's first vectorization was refused.
+ */
+async function readVectraItems(directories, collectionId, source, model) {
+    if (!await vectraIndexStat(await vectraFolder(directories, collectionId, source, model))) return [];
+    return await (await getIndex(directories, collectionId, source, model)).listItems();
+}
+
 // Standard (Vectra) collections kept loaded for searching. Loading a
 // collection reads and parses its whole index.json, which costs far more than
 // the search itself, and a recall searches every collection each message.
@@ -4206,6 +4313,41 @@ const VECTRA_SEARCH_CACHE_MAX_BYTES = 128 * 1024 * 1024;
 const VECTRA_SEARCH_CACHE_IDLE_MS = 30 * 60 * 1000;
 const vectraSearchCache = new Map(); // folder -> { store, mtimeMs, size, usedAt }
 const vectraFolderLocks = new Map();
+
+/**
+ * VH-150: vectra writes index.json in place, so SillyTavern closing (or the
+ * phone killing it) in the middle of a save left a cut-off file and the whole
+ * collection unreadable. The new index is written beside it and then renamed
+ * over it: after a crash the file is the complete old or the complete new one.
+ */
+const isVectraLeftover = name => /^index\.json\..+\.tmp$/.test(name);
+async function commitVectraUpdate(store) {
+    const folder = store?._folderPath, update = store?._update;
+    const name = store?._indexName ?? 'index.json'; // fixed in the vectra SillyTavern ships
+    if (typeof folder !== 'string' || !update) return await store.endUpdate();
+    const file = path.join(folder, name);
+    const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+        const handle = await fs.open(temporary, 'w');
+        try {
+            await handle.writeFile(store._codec?.serializeIndex ? store._codec.serializeIndex(update) : JSON.stringify(update));
+            await handle.sync();
+        } finally {
+            await handle.close();
+        }
+        await fs.rename(temporary, file);
+        // Files a crash left behind (writes to one folder never overlap).
+        for (const entry of await fs.readdir(folder).catch(() => [])) {
+            if (isVectraLeftover(entry)) await fs.unlink(path.join(folder, entry)).catch(() => {});
+        }
+    } catch (error) {
+        await fs.unlink(temporary).catch(() => {});
+        store.cancelUpdate();
+        throw error;
+    }
+    store._data = update;
+    store._update = undefined;
+}
 
 async function vectraIndexStat(folder) {
     try {
@@ -4335,7 +4477,7 @@ async function moveVectraScope(oldPath, newPath) {
             seen.add(hash);
             await newIndex.upsertItem({ vector: item.vector, metadata: item.metadata });
         }
-        await newIndex.endUpdate();
+        await commitVectraUpdate(newIndex);
         // Only the old index file goes; the folder may be SillyTavern's own parent folder.
         await fs.rm(path.join(oldPath, 'index.json'), { force: true });
         console.log(`[similharity] Moved Standard collection chunks (${seen.size} unique of ${oldItems.length}) into SillyTavern's folder ${newPath}`);

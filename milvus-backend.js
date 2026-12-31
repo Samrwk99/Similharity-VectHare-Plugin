@@ -532,7 +532,6 @@ class MilvusBackend {
             // Explicitly flush to ensure data is visible immediately (crucial for Attu/Search visibility)
             await this.client.flush({ collection_names: [mainCollection] });
             
-            console.log(`[Milvus] Inserted ${items.length} items into ${mainCollection}`);
         } catch (error) {
             console.error('[Milvus] Insert failed:', error.message);
             throw error;

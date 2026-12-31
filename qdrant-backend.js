@@ -534,8 +534,6 @@ class QdrantBackend {
         await this._request('PUT', `/collections/${mainCollection}/points?wait=true`, {
             points: points,
         });
-
-        console.log(`[Qdrant] Inserted ${items.length} vectors into ${mainCollection} (type: ${tenantMetadata.type}, sourceId: ${tenantMetadata.sourceId})`);
     }
 
     /** The stored payload of one item (shared by the legacy and v2 layouts). */
@@ -725,7 +723,6 @@ class QdrantBackend {
         collectionName = this._parseCollectionName(collectionName);
         const mainCollection = collectionName;
 
-        console.log(`[Qdrant] Hybrid query START: collection=${mainCollection}, keywords=${keywords.length}, topK=${topK}`);
 
         // Default options
         const vectorWeight = options.vectorWeight ?? 0.5;
@@ -734,7 +731,6 @@ class QdrantBackend {
         const rrfK = options.rrfK || 60;
         const keywordBoost = options.keywordBoost || 1.5;
 
-        console.log(`[Qdrant] Hybrid options: vectorWeight=${vectorWeight}, keywordWeight=${keywordWeight}, fusion=${fusionMethod}`);
 
         try {
             // Check if collection exists
@@ -745,7 +741,6 @@ class QdrantBackend {
                 return [];
             }
 
-            console.log(`[Qdrant] Collection ${mainCollection} exists, proceeding with hybrid search`);
 
             // Build base filter conditions
             const must = [];
@@ -830,7 +825,6 @@ class QdrantBackend {
                 metadata: result.payload,
             }));
 
-            console.log(`[Qdrant] Vector search complete: ${vectorResults.length} results`);
 
             // ================================================================
             // STRATEGY 2: Keyword Search (Full-Text Matching)
@@ -839,7 +833,6 @@ class QdrantBackend {
             let keywordSearchTruncated = false;
 
             if (keywords && keywords.length > 0) {
-                console.log(`[Qdrant] Starting keyword search with ${keywords.length} keywords: ${keywords.join(', ')}`);
 
                 // Build keyword filter using text matching on 'text' and 'keywords' payload fields
                 const keywordConditions = [];
@@ -954,7 +947,6 @@ class QdrantBackend {
                     ((b.keywordScore ?? 0) - (a.keywordScore ?? 0)) ||
                     (matchCount(b) - matchCount(a))
                 );
-                console.log(`[Qdrant] Keyword search complete: ${keywordResults.length} results`);
             } else {
                 console.log(`[Qdrant] No keywords provided, skipping keyword search`);
             }
@@ -962,7 +954,6 @@ class QdrantBackend {
             // ================================================================
             // STRATEGY 3: Fusion (Combine Vector + Keyword Results)
             // ================================================================
-            console.log(`[Qdrant] Starting fusion: ${vectorResults.length} vector + ${keywordResults.length} keyword results`);
 
             const fusedResults = this._fuseResults(vectorResults, keywordResults, {
                 method: fusionMethod,
@@ -1171,7 +1162,6 @@ class QdrantBackend {
                     throw new Error(`Incomplete Qdrant listing for ${mainCollection}: scrolled ${items.length}, collection reports ${counted?.result?.count}`);
                 }
             }
-            console.log(">>> [Qdrant] Listed", items.length, "items from", mainCollection);
             return items;
         } catch (error) {
             if (this._isNotFound(error)) return [];
@@ -1612,7 +1602,6 @@ class QdrantBackend {
 
         collectionName = this._parseCollectionName(collectionName);
         const mainCollection = collectionName;
-        console.log(mainCollection);
         // Ensure hash is numeric for consistent matching with stored payload
         const numericHash = typeof hash === 'string' ? parseInt(hash, 10) : hash;
 
