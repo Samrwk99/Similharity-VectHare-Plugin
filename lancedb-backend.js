@@ -308,8 +308,6 @@ export class LanceDBBackend {
                 }
                 throw error;
             }
-            console.log(`[LanceDB] Wrote ${records.length} vectors to ${source}/${tableName} ` +
-                `(${collectionId}), replacing ${previous.length} existing`);
             await this._afterWrite(cacheKey, collection);
         }
     }
